@@ -1,0 +1,63 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "seewhodis"
+version = "0.1.0"
+description = "Layer-wise vision saliency (LayerCAM/Finer-CAM/Grad-CAM) and Vision Jacobian Lens (J-space) analysis for PyTorch models."
+readme = "README.md"
+license = "Apache-2.0"
+authors = [{ name = "Noah Woodley", email = "noahcoburn@gmail.com" }]
+requires-python = ">=3.10"
+keywords = ["interpretability", "saliency", "layercam", "gradcam", "jacobian-lens", "pytorch", "re-identification", "vision"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "torch>=2.2",
+    "numpy>=1.26",
+    "pillow>=10.0",
+    "matplotlib>=3.8",
+    "safetensors>=0.4",
+    "pandas>=2.1",
+    "pyarrow>=14.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/noahcoburn/seewhodis"
+Repository = "https://github.com/noahcoburn/seewhodis"
+Issues = "https://github.com/noahcoburn/seewhodis/issues"
+
+[project.optional-dependencies]
+timm = ["timm>=1.0"]
+torchvision = ["torchvision>=0.17"]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+seewhodis = "seewhodis.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/seewhodis"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
