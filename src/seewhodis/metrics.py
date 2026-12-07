@@ -14,7 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
-from seewhodis.objectives import SaliencyObjective, resolve_objective
+from seewhodis.objectives import CosineTargetObjective, SaliencyObjective, resolve_objective
 
 if TYPE_CHECKING:
     from seewhodis.adapters.bundle import ModelBundle
@@ -282,11 +282,14 @@ class WorkspaceEvaluator:
 
             target_vec = self.bundle.gallery_vector_for_id(true_id)
             confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
-            obj = resolve_objective(
-                target_vec=target_vec,
-                confuser_vec=confuser_vec,
-                alpha=alpha if confuser_vec is not None else 0.0,
-            )
+            if target_vec is None and confuser_vec is not None:
+                obj: SaliencyObjective = CosineTargetObjective(confuser_vec)
+            else:
+                obj = resolve_objective(
+                    target_vec=target_vec,
+                    confuser_vec=confuser_vec,
+                    alpha=alpha if confuser_vec is not None else 0.0,
+                )
 
             cam_res = self.cam.attribute(x, objective=obj, layers=layers)
             jlens_res = self.jlens.attribute(x, objective=obj, layers=layers)
