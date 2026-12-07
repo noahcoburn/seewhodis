@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Literal
 
@@ -115,6 +115,34 @@ def inject_channel_delta(
     raise ValueError(f"Unsupported hook layout {spec.layout!r} on '{spec.name}'.")
 
 
+_CHECKPOINT_ATTRS: tuple[str, ...] = (
+    "grad_checkpointing",
+    "use_checkpoint",
+    "gradient_checkpointing",
+)
+
+
+@contextmanager
+def without_grad_checkpointing(model: nn.Module) -> Iterator[None]:
+    """Temporarily disable gradient checkpointing on a model and its submodules."""
+    saved: list[tuple[nn.Module, str, bool]] = []
+    with ExitStack() as stack:
+        hook_fn = getattr(model, "without_grad_checkpointing", None)
+        if callable(hook_fn):
+            stack.enter_context(hook_fn())
+        for mod in model.modules():
+            for attr in _CHECKPOINT_ATTRS:
+                val = getattr(mod, attr, None)
+                if isinstance(val, bool) and val:
+                    saved.append((mod, attr, val))
+                    setattr(mod, attr, False)
+        try:
+            yield
+        finally:
+            for mod, attr, orig in saved:
+                setattr(mod, attr, orig)
+
+
 def check_no_inplace_modules(model: nn.Module) -> None:
     """Raise RuntimeError if any submodule uses inplace=True operations."""
     offenders: list[str] = []
@@ -199,7 +227,8 @@ class ModelAdapter(ABC):
         was_training = self.model.training
         self.model.eval()
         try:
-            yield
+            with without_grad_checkpointing(self.model):
+                yield
         finally:
             self.model.train(was_training)
 

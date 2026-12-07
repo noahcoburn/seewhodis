@@ -16,6 +16,7 @@ from seewhodis.adapters import (
     check_no_inplace_modules,
     load_weights,
     register_model_builder,
+    without_grad_checkpointing,
 )
 from seewhodis.contracts import (
     BundleManifest,
@@ -103,4 +104,5 @@ __all__ = [
     "upsample_map",
     "validate_bundle",
     "validate_manifest",
+    "without_grad_checkpointing",
 ]

@@ -1,6 +1,12 @@
 """Model adapters and standalone bundle loading utilities."""
 
-from seewhodis.adapters.base import HookedTensor, HookSpec, ModelAdapter, check_no_inplace_modules
+from seewhodis.adapters.base import (
+    HookedTensor,
+    HookSpec,
+    ModelAdapter,
+    check_no_inplace_modules,
+    without_grad_checkpointing,
+)
 from seewhodis.adapters.bundle import (
     LetterboxResize,
     ModelBundle,
@@ -31,4 +37,5 @@ __all__ = [
     "check_no_inplace_modules",
     "load_weights",
     "register_model_builder",
+    "without_grad_checkpointing",
 ]

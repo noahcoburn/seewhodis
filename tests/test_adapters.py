@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+
 import pytest
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
-from seewhodis import CNNAdapter, SwinAdapter, ViTAdapter
+from seewhodis import (
+    CNNAdapter,
+    LayerCAMAnalyzer,
+    SwinAdapter,
+    VisionJLensAnalyzer,
+    ViTAdapter,
+    without_grad_checkpointing,
+)
 
 
 class _SyntheticCNN(nn.Module):
@@ -124,3 +135,82 @@ def test_adapter_rejects_inplace_modules() -> None:
     adapter = CNNAdapter(model)
     with pytest.raises(RuntimeError, match="inplace=True"):
         adapter.validate((3, 16, 16))
+
+
+def test_grad_checkpointing_context_method_and_attribute_guard() -> None:
+    class _CheckpointedBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.conv = nn.Conv2d(6, 6, 3, padding=1)
+            self.use_checkpoint = True
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            if self.use_checkpoint:
+                return checkpoint(self.conv, x, use_reentrant=False)
+            return self.conv(x)
+
+    class _CheckpointedCNN(nn.Module):
+        def __init__(self, expose_ctx: bool) -> None:
+            super().__init__()
+            self.stage1 = nn.Sequential(nn.Conv2d(3, 6, 3, padding=1), nn.ReLU(inplace=False))
+            self.stage2 = _CheckpointedBlock()
+            self.head = nn.Linear(6, 4)
+            self.grad_checkpointing = True
+            self.ctx_calls = 0
+            self._expose_ctx = expose_ctx
+
+        @contextmanager
+        def without_grad_checkpointing(self) -> Iterator[None]:
+            self.ctx_calls += 1
+            prev_top = self.grad_checkpointing
+            prev_blk = self.stage2.use_checkpoint
+            self.grad_checkpointing = False
+            self.stage2.use_checkpoint = False
+            try:
+                yield
+            finally:
+                self.grad_checkpointing = prev_top
+                self.stage2.use_checkpoint = prev_blk
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            assert not self.grad_checkpointing
+            assert not self.stage2.use_checkpoint
+            h = self.stage2(self.stage1(x))
+            return self.head(h.mean(dim=(2, 3)))
+
+    # Case 1: Model exposing without_grad_checkpointing()
+    model_ctx = _CheckpointedCNN(expose_ctx=True)
+    adapter_ctx = CNNAdapter(model_ctx, hook_specs=None)
+    acts = adapter_ctx.validate((3, 16, 16))
+    assert len(acts) == 2
+    assert model_ctx.ctx_calls >= 1
+    assert model_ctx.grad_checkpointing is True
+    assert model_ctx.stage2.use_checkpoint is True
+
+    cam = LayerCAMAnalyzer(adapter_ctx)
+    x = torch.randn(1, 3, 16, 16)
+    target = torch.tensor([1.0, 0.0, 0.0, 0.0])
+    cam.attribute(x, target_vec=target)
+    lens = VisionJLensAnalyzer(adapter_ctx).fit([torch.randn(2, 3, 16, 16)])
+    lens.attribute(x, target_vec=target)
+    assert model_ctx.grad_checkpointing is True
+    assert model_ctx.stage2.use_checkpoint is True
+
+    # Case 2: Model without custom context manager (attribute fallback)
+    class _FlagOnlyCNN(_CheckpointedCNN):
+        without_grad_checkpointing = None  # type: ignore[assignment]
+
+    model_attr = _FlagOnlyCNN(expose_ctx=False)
+    adapter_attr = CNNAdapter(model_attr)
+    LayerCAMAnalyzer(adapter_attr).attribute(x, target_vec=target)
+    VisionJLensAnalyzer(adapter_attr).fit([torch.randn(2, 3, 16, 16)])
+    assert model_attr.grad_checkpointing is True
+    assert model_attr.stage2.use_checkpoint is True
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with without_grad_checkpointing(model_attr):
+            assert not model_attr.grad_checkpointing
+            assert not model_attr.stage2.use_checkpoint
+            raise RuntimeError("boom")
+    assert model_attr.grad_checkpointing is True
+    assert model_attr.stage2.use_checkpoint is True

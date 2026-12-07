@@ -14,6 +14,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 from PIL import Image
 
+from seewhodis.adapters.base import without_grad_checkpointing
 from seewhodis.objectives import SaliencyObjective, resolve_objective
 
 if TYPE_CHECKING:
@@ -122,7 +123,7 @@ def _faithfulness_auc(
     model.eval()
     scores: list[float] = []
     try:
-        with torch.no_grad():
+        with without_grad_checkpointing(model), torch.no_grad():
             for step in range(steps + 1):
                 k = int(round((step / steps) * num_pixels))
                 mask = torch.zeros(num_pixels, device=x.device, dtype=torch.bool)
@@ -273,51 +274,60 @@ class WorkspaceEvaluator:
         bg_leaks_cam: dict[str, list[float]] = {name: [] for name in layers}
         bg_leaks_jlens: dict[str, list[float]] = {name: [] for name in layers}
 
-        for x, meta in probe_loader:
-            x = x.to(device)
-            true_id = str(meta["true_id"][0])
-            conf_id = str(meta["confuser_id"][0])
-            split_type = str(meta["split_type"][0])
-            mask_path = str(meta["mask_path"][0])
+        with without_grad_checkpointing(self.bundle.model):
+            for x, meta in probe_loader:
+                x = x.to(device)
+                true_id = str(meta["true_id"][0])
+                conf_id = str(meta["confuser_id"][0])
+                split_type = str(meta["split_type"][0])
+                mask_path = str(meta["mask_path"][0])
 
-            target_vec = self.bundle.gallery_vector_for_id(true_id)
-            confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
-            obj = resolve_objective(
-                target_vec=target_vec,
-                confuser_vec=confuser_vec,
-                alpha=alpha if confuser_vec is not None else 0.0,
-            )
+                target_vec = self.bundle.gallery_vector_for_id(true_id)
+                confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
+                obj = resolve_objective(
+                    target_vec=target_vec,
+                    confuser_vec=confuser_vec,
+                    alpha=alpha if confuser_vec is not None else 0.0,
+                )
 
-            cam_res = self.cam.attribute(x, objective=obj, layers=layers)
-            jlens_res = self.jlens.attribute(x, objective=obj, layers=layers)
-            proj = self.jlens.project_embeddings(x, center=True, l2_normalize=True, layers=layers)
+                cam_res = self.cam.attribute(x, objective=obj, layers=layers)
+                jlens_res = self.jlens.attribute(x, objective=obj, layers=layers)
+                proj = self.jlens.project_embeddings(
+                    x, center=True, l2_normalize=True, layers=layers
+                )
 
-            fg_mask: torch.Tensor | None = None
-            if mask_path and Path(mask_path).exists():
-                with Image.open(mask_path) as m_img:
-                    m_resized = m_img.convert("L").resize((x.shape[3], x.shape[2]))
-                    fg_mask = torch.from_numpy(np.asarray(m_resized, dtype=np.float32) / 255.0)
+                fg_mask: torch.Tensor | None = None
+                if mask_path and Path(mask_path).exists():
+                    with Image.open(mask_path) as m_img:
+                        m_resized = m_img.convert("L").resize((x.shape[3], x.shape[2]))
+                        fg_mask = torch.from_numpy(
+                            np.asarray(m_resized, dtype=np.float32) / 255.0
+                        )
 
-            if split_type != "unseen_new_animal" and target_vec is not None:
-                known_query_ids.append(true_id)
+                if split_type != "unseen_new_animal" and target_vec is not None:
+                    known_query_ids.append(true_id)
+                    for name in layers:
+                        layer_embs[name].append(proj[name][0].cpu())
+
                 for name in layers:
-                    layer_embs[name].append(proj[name][0].cpu())
-
-            for name in layers:
-                m_cam = cam_res.maps[name][0].cpu()
-                m_jl = jlens_res.maps[name][0].cpu()
-                cos_sims[name].append(spatial_cosine_sim(m_cam, m_jl))
-                ious[name].append(top_k_iou(m_cam, m_jl, frac=0.20))
-                if fg_mask is not None:
-                    bg_leaks_cam[name].append(background_leakage(m_cam, fg_mask))
-                    bg_leaks_jlens[name].append(background_leakage(m_jl, fg_mask))
-                if compute_faithfulness:
-                    cam_del_aucs[name].append(
-                        deletion_auc(self.bundle.model, x, m_cam, obj, steps=faithfulness_steps)
-                    )
-                    jlens_del_aucs[name].append(
-                        deletion_auc(self.bundle.model, x, m_jl, obj, steps=faithfulness_steps)
-                    )
+                    m_cam = cam_res.maps[name][0].cpu()
+                    m_jl = jlens_res.maps[name][0].cpu()
+                    cos_sims[name].append(spatial_cosine_sim(m_cam, m_jl))
+                    ious[name].append(top_k_iou(m_cam, m_jl, frac=0.20))
+                    if fg_mask is not None:
+                        bg_leaks_cam[name].append(background_leakage(m_cam, fg_mask))
+                        bg_leaks_jlens[name].append(background_leakage(m_jl, fg_mask))
+                    if compute_faithfulness:
+                        cam_del_aucs[name].append(
+                            deletion_auc(
+                                self.bundle.model, x, m_cam, obj, steps=faithfulness_steps
+                            )
+                        )
+                        jlens_del_aucs[name].append(
+                            deletion_auc(
+                                self.bundle.model, x, m_jl, obj, steps=faithfulness_steps
+                            )
+                        )
 
         rows: list[dict[str, Any]] = []
         gallery_embs = self.bundle.gallery_vectors
