@@ -141,4 +141,6 @@ def resolve_objective(
         return FinerDiffObjective(target_vec=target_vec, confuser_vec=confuser_vec, alpha=alpha)
     if target_vec is not None:
         return CosineTargetObjective(target_vec=target_vec)
+    if confuser_vec is not None:
+        return CosineTargetObjective(target_vec=confuser_vec)
     return SelfNormObjective()

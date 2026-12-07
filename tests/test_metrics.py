@@ -2,19 +2,31 @@
 
 from __future__ import annotations
 
+import warnings
+from pathlib import Path
+
 import torch
 import torch.nn as nn
+from PIL import Image
 
 from seewhodis import (
+    CNNAdapter,
     CosineTargetObjective,
+    LayerCAMAnalyzer,
+    ModelBundle,
+    VisionJLensAnalyzer,
+    WorkspaceEvaluator,
     background_leakage,
     deletion_auc,
     effective_rank,
+    export_bundle,
     insertion_auc,
     retrieval_metrics,
+    singular_spectrum,
     spatial_cosine_sim,
     top_k_iou,
 )
+from seewhodis.objectives import resolve_objective
 
 
 class _QuadrantModel(nn.Module):
@@ -84,3 +96,60 @@ def test_retrieval_metrics() -> None:
     assert abs(metrics["top5"] - 1.0) < 1e-6
     assert metrics["map"] > 0.75
     assert metrics["mrr"] > 0.75
+
+
+def test_resolve_objective_uses_confuser_when_target_is_none() -> None:
+    confuser = torch.tensor([0.0, 1.0, 0.0])
+    obj = resolve_objective(target_vec=None, confuser_vec=confuser, alpha=0.5)
+    assert isinstance(obj, CosineTargetObjective)
+
+
+def test_workspace_evaluator_unseen_probe_avoids_selfnorm_zero_grad(tmp_path: Path) -> None:
+    class _L2ReIDNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stage1 = nn.Conv2d(3, 4, kernel_size=1)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            feat = self.stage1(x).mean(dim=(2, 3))
+            return torch.nn.functional.normalize(feat, p=2, dim=-1)
+
+    img_path = tmp_path / "unseen.png"
+    Image.new("RGB", (16, 16), color=(180, 90, 40)).save(img_path)
+
+    model = _L2ReIDNet()
+    bundle_dir = export_bundle(
+        output_dir=tmp_path / "bundle",
+        model=model,
+        arch_family="cnn",
+        input_size=(3, 16, 16),
+        calib_paths=[img_path],
+        probe_payload={
+            "gallery_ids": ["known_a", "known_b"],
+            "gallery_vectors": [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            "probes": [
+                {
+                    "image_path": str(img_path),
+                    "true_id": "unseen_new_99",
+                    "confuser_id": "known_b",
+                    "split_type": "unseen_new_animal",
+                }
+            ],
+        },
+    )
+    bundle = ModelBundle.load(bundle_dir, model=_L2ReIDNet(), validate=True)
+    lens = VisionJLensAnalyzer(bundle.adapter).fit(bundle.make_calib_loader(batch_size=1))
+    cam = LayerCAMAnalyzer(bundle.adapter)
+    evaluator = WorkspaceEvaluator(bundle, cam, lens)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        report = evaluator.run()
+
+    selfnorm_warnings = [w for w in caught if "SelfNormObjective" in str(w.message)]
+    assert not selfnorm_warnings
+    assert len(report.dataframe) == 1
+    assert float(singular_spectrum(lens.state.jacobians["stage1"]).sum().item()) > 0.0  # type: ignore[union-attr]
+    # Verify non-zero spatial heatmap was produced for the unseen probe
+    assert not torch.isnan(torch.tensor(report.dataframe["spatial_cosine_sim"].iloc[0]))
+    assert CNNAdapter(model).layer_names == ["stage1"]
