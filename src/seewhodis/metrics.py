@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from PIL import Image
 
 from seewhodis.adapters.base import without_grad_checkpointing
-from seewhodis.objectives import SaliencyObjective, resolve_objective
+from seewhodis.objectives import CosineTargetObjective, SaliencyObjective, resolve_objective
 
 if TYPE_CHECKING:
     from seewhodis.adapters.bundle import ModelBundle
@@ -282,8 +282,16 @@ class WorkspaceEvaluator:
                 split_type = str(meta["split_type"][0])
                 mask_path = str(meta["mask_path"][0])
 
+<<<<<<< HEAD
                 target_vec = self.bundle.gallery_vector_for_id(true_id)
                 confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
+=======
+            target_vec = self.bundle.gallery_vector_for_id(true_id)
+            confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
+            if target_vec is None and confuser_vec is not None:
+                obj: SaliencyObjective = CosineTargetObjective(confuser_vec)
+            else:
+>>>>>>> fix/issue-3-unseen-objective
                 obj = resolve_objective(
                     target_vec=target_vec,
                     confuser_vec=confuser_vec,
