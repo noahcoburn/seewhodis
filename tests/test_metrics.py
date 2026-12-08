@@ -153,3 +153,63 @@ def test_workspace_evaluator_unseen_probe_avoids_selfnorm_zero_grad(tmp_path: Pa
     # Verify non-zero spatial heatmap was produced for the unseen probe
     assert not torch.isnan(torch.tensor(report.dataframe["spatial_cosine_sim"].iloc[0]))
     assert CNNAdapter(model).layer_names == ["stage1"]
+
+
+def test_workspace_evaluator_sign_inversion_diagnostics(tmp_path: Path) -> None:
+    class _InvertedBundleNet(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.stage1 = nn.Conv2d(3, 2, kernel_size=1, bias=False)
+            with torch.no_grad():
+                self.stage1.weight.zero_()
+                self.stage1.weight[0, 0, 0, 0] = 1.0
+                self.stage1.weight[1, 1, 0, 0] = 1.0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            h = self.stage1(x)
+            out = -h + 2.0 * torch.nn.functional.relu(h - 1.0)
+            return out.mean(dim=(2, 3))
+
+    calib_img = tmp_path / "calib.png"
+    probe_img = tmp_path / "probe.png"
+    Image.new("RGB", (16, 16), color=(64, 0, 0)).save(calib_img)
+    probe_arr = torch.zeros(16, 16, 3, dtype=torch.uint8)
+    probe_arr[:, :8, 0] = 255
+    Image.fromarray(probe_arr.numpy()).save(probe_img)
+
+    bundle_dir = export_bundle(
+        output_dir=tmp_path / "bundle_inv",
+        model=_InvertedBundleNet(),
+        arch_family="cnn",
+        input_size=(3, 16, 16),
+        calib_paths=[calib_img],
+        probe_payload={
+            "gallery_ids": ["id_a", "id_b"],
+            "gallery_vectors": [[1.0, 0.0], [0.0, 1.0]],
+            "probes": [
+                {
+                    "image_path": str(probe_img),
+                    "true_id": "id_a",
+                    "confuser_id": "id_b",
+                    "split_type": "seen",
+                }
+            ],
+        },
+    )
+    bundle = ModelBundle.load(bundle_dir, model=_InvertedBundleNet(), validate=True)
+    lens = VisionJLensAnalyzer(bundle.adapter).fit(bundle.make_calib_loader(batch_size=1))
+    cam = LayerCAMAnalyzer(bundle.adapter)
+    evaluator = WorkspaceEvaluator(bundle, cam, lens)
+
+    rep_relu = evaluator.run(jlens_activation_mode="relu")
+    rep_auto = evaluator.run(jlens_activation_mode="auto", jlens_normalize_mode="global")
+
+    for col in ("jlens_signed_cam_cos", "jlens_neg_energy_frac", "jlens_sign_inverted_frac"):
+        assert col in rep_relu.dataframe.columns
+        assert col in rep_auto.dataframe.columns
+
+    assert float(rep_relu.dataframe["jlens_signed_cam_cos"].iloc[0]) < 0.0
+    assert float(rep_relu.dataframe["jlens_neg_energy_frac"].iloc[0]) > 0.5
+    assert float(rep_auto.dataframe["spatial_cosine_sim"].iloc[0]) > float(
+        rep_relu.dataframe["spatial_cosine_sim"].iloc[0]
+    )

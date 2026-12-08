@@ -224,12 +224,24 @@ def _cmd_map(args: argparse.Namespace) -> int:
     if args.mode in ("layercam", "finercam", "gradcam"):
         cam_mode = "gradcam" if args.mode == "gradcam" else "layercam"
         analyzer = LayerCAMAnalyzer(adapter, cam_mode=cam_mode)
-        res = analyzer.attribute(x, objective=obj, layers=[args.layer])
+        res = analyzer.attribute(
+            x,
+            objective=obj,
+            layers=[args.layer],
+            normalize_mode=args.normalize_mode,
+        )
     elif args.mode == "jlens":
         if args.lens is None:
             raise ValueError("--mode jlens requires --lens <path>.")
         lens = VisionJLensAnalyzer.from_file(adapter, args.lens)
-        res = lens.attribute(x, objective=obj, layers=[args.layer], center=args.center)
+        res = lens.attribute(
+            x,
+            objective=obj,
+            layers=[args.layer],
+            center=args.center,
+            activation_mode=args.jlens_activation,
+            normalize_mode=args.jlens_normalize_mode or args.normalize_mode,
+        )
     else:
         raise ValueError(f"Unsupported map mode {args.mode!r}.")
 
@@ -253,12 +265,22 @@ def _cmd_gif(args: argparse.Namespace) -> int:
     jlens_res = None
     if args.mode in ("layercam", "finercam", "gradcam", "both"):
         cam_mode = "gradcam" if args.mode == "gradcam" else "layercam"
-        cam_res = LayerCAMAnalyzer(adapter, cam_mode=cam_mode).attribute(x, objective=obj)
+        cam_res = LayerCAMAnalyzer(adapter, cam_mode=cam_mode).attribute(
+            x, objective=obj, normalize_mode=args.normalize_mode
+        )
     if args.mode in ("jlens", "both"):
         if args.lens is None:
             raise ValueError(f"--mode {args.mode} requires --lens <path>.")
+        ref_maps = (
+            cam_res.maps if cam_res is not None and args.jlens_activation == "auto" else None
+        )
         jlens_res = VisionJLensAnalyzer.from_file(adapter, args.lens).attribute(
-            x, objective=obj, center=args.center
+            x,
+            objective=obj,
+            center=args.center,
+            activation_mode=args.jlens_activation,
+            normalize_mode=args.jlens_normalize_mode or args.normalize_mode,
+            reference_maps=ref_maps,
         )
 
     if args.mode in ("layercam", "finercam", "gradcam"):
@@ -340,6 +362,9 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         max_probes=args.max_probes,
         alpha=args.alpha,
         compute_faithfulness=args.compute_faithfulness,
+        jlens_activation_mode=args.jlens_activation,
+        jlens_normalize_mode=args.jlens_normalize_mode,
+        mask_background=args.mask_background,
     )
     out_path = Path(args.output)
     if out_path.suffix == ".csv":
@@ -399,6 +424,24 @@ def build_parser() -> argparse.ArgumentParser:
             default="calib_mean",
             help="Spatial activation centering for J-Lens maps.",
         )
+        p_vis.add_argument(
+            "--normalize-mode",
+            choices=["per_layer", "global"],
+            default=None,
+            help="Heatmap normalization across spatial layers ('per_layer' or 'global').",
+        )
+        p_vis.add_argument(
+            "--jlens-normalize-mode",
+            choices=["per_layer", "global"],
+            default=None,
+            help="Override heatmap normalization for J-Lens maps ('per_layer' or 'global').",
+        )
+        p_vis.add_argument(
+            "--jlens-activation",
+            choices=["relu", "abs", "signed", "auto"],
+            default="relu",
+            help="Projection sign handling for J-Lens maps.",
+        )
         p_vis.add_argument("--output", type=Path, required=True)
         if cmd_name == "map":
             p_vis.add_argument("--layer", type=str, required=True)
@@ -426,6 +469,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_ana.add_argument("--max-probes", type=int, default=None)
     p_ana.add_argument("--alpha", type=float, default=0.5)
     p_ana.add_argument("--compute-faithfulness", action="store_true")
+    p_ana.add_argument(
+        "--jlens-activation",
+        choices=["relu", "abs", "signed", "auto"],
+        default="relu",
+        help="Projection sign handling for J-Lens evaluation.",
+    )
+    p_ana.add_argument(
+        "--jlens-normalize-mode",
+        choices=["per_layer", "global"],
+        default=None,
+        help="Heatmap normalization for J-Lens maps ('per_layer' or 'global').",
+    )
+    p_ana.add_argument(
+        "--mask-background",
+        action="store_true",
+        help="Mask J-Lens heatmaps to probe foreground before normalization.",
+    )
 
     return parser
 

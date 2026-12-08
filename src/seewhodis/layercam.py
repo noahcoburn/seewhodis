@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 import torch
@@ -24,6 +24,8 @@ class AttributionResult:
     maps: dict[str, torch.Tensor]
     raw_shapes: dict[str, tuple[int, int]]
     output: torch.Tensor
+    layer_stats: dict[str, dict[str, float]] = field(default_factory=dict)
+    signed_maps: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 class LayerCAMAnalyzer:
@@ -54,6 +56,7 @@ class LayerCAMAnalyzer:
         confuser_class: int | None = None,
         layers: Sequence[str] | None = None,
         cam_mode: CAMMode | None = None,
+        normalize_mode: NormalizeMode | None = None,
     ) -> AttributionResult:
         """Compute normalized `[B, H_0, W_0]` saliency maps across requested layers."""
         if x.ndim != 4:
@@ -61,6 +64,7 @@ class LayerCAMAnalyzer:
         active_mode = cam_mode if cam_mode is not None else self.cam_mode
         if active_mode not in ("layercam", "gradcam"):
             raise ValueError(f"Unsupported cam_mode {active_mode!r}. Use 'layercam' or 'gradcam'.")
+        active_norm = normalize_mode if normalize_mode is not None else self.normalize_mode
 
         obj = resolve_objective(
             objective=objective,
@@ -108,5 +112,5 @@ class LayerCAMAnalyzer:
                 smooth_sigma=self.smooth_sigma,
             )
 
-        normed = normalize_heatmaps(raw_maps, mode=self.normalize_mode)
+        normed = normalize_heatmaps(raw_maps, mode=active_norm)
         return AttributionResult(maps=normed, raw_shapes=raw_shapes, output=output)

@@ -38,11 +38,13 @@ lens.save("my_lens.pt")
 | `gradcam` | Which regions drive global channel-pooled gradient importance? | `target_vec` / `target_class` (`LayerCAMAnalyzer(..., cam_mode="gradcam")`) |
 | `jlens` | Where does the *input-invariant linear workspace* $\bar{J}_l$ read centered identity? | Fitted `LENS` + target/confuser direction (`center="calib_mean"` by default) |
 
-- Use `normalize_mode="per_layer"` to see *where* attention shifts at each layer, and `"global"` to inspect *magnitude buildup* across depth.
-- Use `layers=["layer_name"]` (or CLI `seewhodis map --layer ...`) for single-layer inspection, `render_storyboard(..., max_cols=None, cols_per_row=6)` to inspect every layer without subsampling, and `seewhodis gif --mode both` to compare `LayerCAM`/`Finer-CAM` against `J-Lens` side-by-side.
+- Use `normalize_mode="per_layer"` to see *where* attention shifts at each layer, and `"global"` (e.g. `normalize_mode="global"` / `--jlens-normalize-mode global`) to inspect *magnitude buildup* across depth without stretching weak middle Transformer layers to `1.0`.
+- For middle Transformer blocks with background/sink sign inversion, set `activation_mode="auto"` (passing `reference_maps=cam_res.maps`, or standalone negative-energy/peak fallback) or `"abs"`, optionally with `foreground_mask` + `mask_background=True` to zero corner sinks prior to min-max normalization.
+- Use `layers=["layer_name"]` (or CLI `seewhodis map --layer ...`) for single-layer inspection, `render_storyboard(..., max_cols=None, cols_per_row=6)` to inspect every layer without subsampling, and `seewhodis gif --mode both --jlens-activation auto --jlens-normalize-mode global` to compare `LayerCAM`/`Finer-CAM` against `J-Lens` side-by-side.
 
 ## 5. Interpreting Quantitative Workspace Metrics
 
 - **High `jlens_map` + rising `spatial_cosine_sim` + dropping `erank`**: Evidence of a compact, linear Global Identity Workspace (`J-space`).
 - **Jumps in `jlens_map` at stage boundaries**: Stage-gated routing (common in Swin `PatchMerging` or CNN attention stages).
 - **High `LayerCAM` faithfulness (`deletion_auc`) paired with flat `J-Lens` (`jlens_map` near chance)**: Dynamic, input-conditioned nonlinear routing rather than a shared linear basis.
+- **High `jlens_neg_energy_frac` / `jlens_sign_inverted_frac` or negative `jlens_signed_cam_cos`**: Sign inversion in that layer's linear projection (`-proj` aligns with foreground target direction); enable `jlens_activation_mode="auto"` or inspect `signed_maps` and `layer_stats` (`neg_energy_frac`, `sign_inverted_frac`, `bg_leakage`).

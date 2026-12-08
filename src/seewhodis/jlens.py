@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from collections.abc import Callable, Iterable, Sequence, Sized
+from collections.abc import Callable, Iterable, Mapping, Sequence, Sized
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -13,12 +13,12 @@ import torch.nn.functional as F
 
 from seewhodis.adapters.base import ModelAdapter
 from seewhodis.layercam import AttributionResult
-from seewhodis.metrics import effective_rank, singular_spectrum
+from seewhodis.metrics import background_leakage, effective_rank, singular_spectrum
 from seewhodis.objectives import SaliencyObjective, resolve_objective
 from seewhodis.projection import NormalizeMode, normalize_heatmaps, upsample_map
 
 CenterMode = Literal["calib_mean", "spatial_mean", "none"]
-ActivationMode = Literal["relu", "abs", "signed"]
+ActivationMode = Literal["relu", "abs", "signed", "auto"]
 ProgressCallback = Callable[[int, int | None, str], None]
 
 
@@ -31,6 +31,43 @@ class JLensState:
     mean_output: torch.Tensor
     num_samples: int
     layer_order: list[str]
+
+
+def _prepare_mask_batch(
+    mask: torch.Tensor | None,
+    batch_size: int,
+    target_hw: tuple[int, int],
+    device: torch.device,
+) -> torch.Tensor | None:
+    if mask is None:
+        return None
+    m = mask.detach().float().to(device)
+    if m.ndim == 2:
+        m = m.unsqueeze(0).expand(batch_size, -1, -1)
+    elif m.ndim == 4 and m.shape[1] == 1:
+        m = m.squeeze(1)
+    if m.ndim != 3 or m.shape[0] != batch_size:
+        raise ValueError(
+            f"foreground_mask must have shape [H, W], [B, H, W], or [B, 1, H, W], "
+            f"got {tuple(mask.shape)}."
+        )
+    if m.shape[-2:] != target_hw:
+        m = F.interpolate(m.unsqueeze(1), size=target_hw, mode="nearest").squeeze(1)
+    return (m > 0.5).float()
+
+
+def _prepare_ref_batch(
+    ref: torch.Tensor,
+    batch_size: int,
+    target_hw: tuple[int, int],
+    device: torch.device,
+) -> torch.Tensor:
+    r = ref.detach().float().to(device)
+    if r.ndim == 2:
+        r = r.unsqueeze(0).expand(batch_size, -1, -1)
+    if r.shape[-2:] != target_hw:
+        r = upsample_map(r, target_hw=target_hw, mode="bilinear")
+    return r
 
 
 def _normalize_signed_maps(
@@ -371,14 +408,20 @@ class VisionJLensAnalyzer:
         layers: Sequence[str] | None = None,
         center: CenterMode = "calib_mean",
         activation_mode: ActivationMode = "relu",
+        normalize_mode: NormalizeMode | None = None,
+        reference_maps: Mapping[str, torch.Tensor] | None = None,
+        foreground_mask: torch.Tensor | None = None,
+        mask_background: bool = False,
+        return_signed: bool = False,
     ) -> AttributionResult:
         """Compute spatial J-Lens heatmaps via input-invariant linear weights w_l = J_bar_l^T v."""
         if x.ndim != 4:
             raise ValueError(f"Expected 4D input tensor [B, C, H, W], got {tuple(x.shape)}.")
         if center not in ("calib_mean", "spatial_mean", "none"):
             raise ValueError(f"Unsupported center mode {center!r}.")
-        if activation_mode not in ("relu", "abs", "signed"):
+        if activation_mode not in ("relu", "abs", "signed", "auto"):
             raise ValueError(f"Unsupported activation_mode {activation_mode!r}.")
+        active_norm = normalize_mode if normalize_mode is not None else self.normalize_mode
 
         state = self._require_state()
         target_layers = self._resolve_target_layers(state, layers)
@@ -397,8 +440,12 @@ class VisionJLensAnalyzer:
         if direction is None:
             direction = F.normalize(output.detach(), p=2, dim=-1)
 
+        fg_mask_batch = _prepare_mask_batch(foreground_mask, x.shape[0], target_hw, x.device)
         raw_maps: dict[str, torch.Tensor] = {}
+        raw_signed_maps: dict[str, torch.Tensor] = {}
         raw_shapes: dict[str, tuple[int, int]] = {}
+        layer_stats: dict[str, dict[str, float]] = {}
+
         for name in target_layers:
             act = acts[name].spatial.float()
             raw_shapes[name] = (act.shape[2], act.shape[3])
@@ -416,25 +463,86 @@ class VisionJLensAnalyzer:
                 w_l = (v @ j_bar).unsqueeze(-1).unsqueeze(-1)
 
             proj = (act * w_l).sum(dim=1)
+            pos = F.relu(proj)
+            neg = F.relu(-proj)
+            pos_energy = pos.sum(dim=(1, 2))
+            neg_energy = neg.sum(dim=(1, 2))
+            neg_frac = neg_energy / (pos_energy + neg_energy + 1e-8)
+            pos_peak = pos.flatten(1).max(dim=1).values
+            neg_peak = neg.flatten(1).max(dim=1).values
+
+            signed_up: torch.Tensor | None = None
+            ref_tensor = reference_maps.get(name) if reference_maps is not None else None
+            if return_signed or ref_tensor is not None:
+                signed_up = upsample_map(
+                    proj,
+                    target_hw=target_hw,
+                    mode="bilinear",
+                    smooth_sigma=self.smooth_sigma,
+                )
+            if return_signed and signed_up is not None:
+                raw_signed_maps[name] = signed_up
+
+            inverted_flags = (neg_frac > 0.5) & (neg_peak > pos_peak)
+            if ref_tensor is not None and signed_up is not None:
+                ref_b = _prepare_ref_batch(ref_tensor, x.shape[0], target_hw, proj.device)
+                dot = (ref_b.flatten(1) * signed_up.flatten(1)).sum(dim=1)
+                inverted_flags = dot < 0.0
+
             if activation_mode == "relu":
-                heatmap = F.relu(proj)
+                heatmap = pos
             elif activation_mode == "abs":
                 heatmap = proj.abs()
-            else:
+            elif activation_mode == "signed":
                 heatmap = proj
+            elif ref_tensor is not None:
+                flip_view = inverted_flags.view(-1, 1, 1)
+                heatmap = F.relu(torch.where(flip_view, -proj, proj))
+            else:
+                use_abs = inverted_flags.view(-1, 1, 1)
+                heatmap = torch.where(use_abs, proj.abs(), pos)
 
-            raw_maps[name] = upsample_map(
+            up_map = upsample_map(
                 heatmap,
                 target_hw=target_hw,
                 mode="bilinear",
                 smooth_sigma=self.smooth_sigma,
             )
 
+            stats: dict[str, float] = {
+                "pos_energy": float(pos_energy.mean().item()),
+                "neg_energy": float(neg_energy.mean().item()),
+                "neg_energy_frac": float(neg_frac.mean().item()),
+                "pos_peak": float(pos_peak.mean().item()),
+                "neg_peak": float(neg_peak.mean().item()),
+                "sign_inverted_frac": float(inverted_flags.float().mean().item()),
+            }
+            if fg_mask_batch is not None:
+                leak = sum(
+                    background_leakage(up_map[b], fg_mask_batch[b]) for b in range(x.shape[0])
+                ) / float(x.shape[0])
+                stats["bg_leakage"] = float(leak)
+                if mask_background and activation_mode != "signed":
+                    up_map = up_map * fg_mask_batch.to(device=up_map.device, dtype=up_map.dtype)
+
+            raw_maps[name] = up_map
+            layer_stats[name] = stats
+
         if activation_mode == "signed":
-            normed = _normalize_signed_maps(raw_maps, mode=self.normalize_mode)
+            normed = _normalize_signed_maps(raw_maps, mode=active_norm)
         else:
-            normed = normalize_heatmaps(raw_maps, mode=self.normalize_mode)
-        return AttributionResult(maps=normed, raw_shapes=raw_shapes, output=output.detach())
+            normed = normalize_heatmaps(raw_maps, mode=active_norm)
+
+        signed_out = (
+            _normalize_signed_maps(raw_signed_maps, mode=active_norm) if return_signed else {}
+        )
+        return AttributionResult(
+            maps=normed,
+            raw_shapes=raw_shapes,
+            output=output.detach(),
+            layer_stats=layer_stats,
+            signed_maps=signed_out,
+        )
 
     def singular_spectra(self) -> dict[str, torch.Tensor]:
         """Return singular values of J_bar_l for each layer."""

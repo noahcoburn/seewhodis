@@ -168,6 +168,12 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
                 "0",
                 "--mode",
                 "both",
+                "--normalize-mode",
+                "per_layer",
+                "--jlens-normalize-mode",
+                "global",
+                "--jlens-activation",
+                "auto",
                 "--output",
                 str(gif_path),
                 "--storyboard",
@@ -196,6 +202,11 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
                 "--plot",
                 str(plot_path),
                 "--compute-faithfulness",
+                "--jlens-activation",
+                "auto",
+                "--jlens-normalize-mode",
+                "global",
+                "--mask-background",
                 "--trust-remote-code",
                 "--device",
                 "cpu",
@@ -206,4 +217,6 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
     df = pd.read_parquet(parquet_path)
     assert len(df) == 2
     assert "erank" in df.columns
+    for col in ("jlens_signed_cam_cos", "jlens_neg_energy_frac", "jlens_sign_inverted_frac"):
+        assert col in df.columns
     assert plot_path.exists()

@@ -19,8 +19,9 @@ from seewhodis.objectives import CosineTargetObjective, SaliencyObjective, resol
 
 if TYPE_CHECKING:
     from seewhodis.adapters.bundle import ModelBundle
-    from seewhodis.jlens import VisionJLensAnalyzer
+    from seewhodis.jlens import ActivationMode, CenterMode, VisionJLensAnalyzer
     from seewhodis.layercam import LayerCAMAnalyzer
+    from seewhodis.projection import NormalizeMode
 
 
 def _to_flat_float(tensor: torch.Tensor) -> torch.Tensor:
@@ -255,6 +256,10 @@ class WorkspaceEvaluator:
         alpha: float = 0.5,
         compute_faithfulness: bool = False,
         faithfulness_steps: int = 8,
+        jlens_center: CenterMode = "calib_mean",
+        jlens_activation_mode: ActivationMode = "relu",
+        jlens_normalize_mode: NormalizeMode | None = None,
+        mask_background: bool = False,
     ) -> WorkspaceReport:
         """Evaluate every hooked layer across bundle probes and return WorkspaceReport."""
         state = self.jlens._require_state()
@@ -268,6 +273,9 @@ class WorkspaceEvaluator:
         layer_embs: dict[str, list[torch.Tensor]] = {name: [] for name in layers}
         known_query_ids: list[str] = []
         cos_sims: dict[str, list[float]] = {name: [] for name in layers}
+        signed_cam_cos: dict[str, list[float]] = {name: [] for name in layers}
+        neg_energy_fracs: dict[str, list[float]] = {name: [] for name in layers}
+        sign_inverted_flags: dict[str, list[float]] = {name: [] for name in layers}
         ious: dict[str, list[float]] = {name: [] for name in layers}
         cam_del_aucs: dict[str, list[float]] = {name: [] for name in layers}
         jlens_del_aucs: dict[str, list[float]] = {name: [] for name in layers}
@@ -293,12 +301,6 @@ class WorkspaceEvaluator:
                         alpha=alpha if confuser_vec is not None else 0.0,
                     )
 
-                cam_res = self.cam.attribute(x, objective=obj, layers=layers)
-                jlens_res = self.jlens.attribute(x, objective=obj, layers=layers)
-                proj = self.jlens.project_embeddings(
-                    x, center=True, l2_normalize=True, layers=layers
-                )
-
                 fg_mask: torch.Tensor | None = None
                 if mask_path and Path(mask_path).exists():
                     with Image.open(mask_path) as m_img:
@@ -306,6 +308,23 @@ class WorkspaceEvaluator:
                         fg_mask = torch.from_numpy(
                             np.asarray(m_resized, dtype=np.float32) / 255.0
                         )
+
+                cam_res = self.cam.attribute(x, objective=obj, layers=layers)
+                jlens_res = self.jlens.attribute(
+                    x,
+                    objective=obj,
+                    layers=layers,
+                    center=jlens_center,
+                    activation_mode=jlens_activation_mode,
+                    normalize_mode=jlens_normalize_mode,
+                    reference_maps=cam_res.maps if jlens_activation_mode == "auto" else None,
+                    foreground_mask=fg_mask,
+                    mask_background=mask_background,
+                    return_signed=True,
+                )
+                proj = self.jlens.project_embeddings(
+                    x, center=True, l2_normalize=True, layers=layers
+                )
 
                 if split_type != "unseen_new_animal" and target_vec is not None:
                     known_query_ids.append(true_id)
@@ -315,7 +334,12 @@ class WorkspaceEvaluator:
                 for name in layers:
                     m_cam = cam_res.maps[name][0].cpu()
                     m_jl = jlens_res.maps[name][0].cpu()
+                    m_signed = jlens_res.signed_maps[name][0].cpu()
+                    signed_cos = spatial_cosine_sim(m_cam, m_signed)
                     cos_sims[name].append(spatial_cosine_sim(m_cam, m_jl))
+                    signed_cam_cos[name].append(signed_cos)
+                    neg_energy_fracs[name].append(jlens_res.layer_stats[name]["neg_energy_frac"])
+                    sign_inverted_flags[name].append(1.0 if signed_cos < 0.0 else 0.0)
                     ious[name].append(top_k_iou(m_cam, m_jl, frac=0.20))
                     if fg_mask is not None:
                         bg_leaks_cam[name].append(background_leakage(m_cam, fg_mask))
@@ -358,6 +382,21 @@ class WorkspaceEvaluator:
                 "jlens_mrr": ret["mrr"],
                 "spatial_cosine_sim": (
                     float(np.mean(cos_sims[name])) if cos_sims[name] else float("nan")
+                ),
+                "jlens_signed_cam_cos": (
+                    float(np.mean(signed_cam_cos[name]))
+                    if signed_cam_cos[name]
+                    else float("nan")
+                ),
+                "jlens_neg_energy_frac": (
+                    float(np.mean(neg_energy_fracs[name]))
+                    if neg_energy_fracs[name]
+                    else float("nan")
+                ),
+                "jlens_sign_inverted_frac": (
+                    float(np.mean(sign_inverted_flags[name]))
+                    if sign_inverted_flags[name]
+                    else float("nan")
                 ),
                 "top20_iou": float(np.mean(ious[name])) if ious[name] else float("nan"),
                 "erank": eranks[name],

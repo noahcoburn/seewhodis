@@ -45,7 +45,16 @@ lens.save("lenses/my_model_lens.pt")
 cam = LayerCAMAnalyzer(adapter, cam_mode="layercam")
 gradcam = LayerCAMAnalyzer(adapter, cam_mode="gradcam")
 finer_maps = cam.attribute(x, target_vec=z_target, confuser_vec=z_confuser, alpha=0.5)
-jlens_maps = lens.attribute(x, target_vec=z_target, confuser_vec=z_confuser, alpha=0.5, center="calib_mean")
+jlens_maps = lens.attribute(
+    x,
+    target_vec=z_target,
+    confuser_vec=z_confuser,
+    alpha=0.5,
+    center="calib_mean",
+    activation_mode="auto",
+    normalize_mode="global",
+    reference_maps=finer_maps.maps,
+)
 
 img = Image.open("query.jpg").convert("RGB")
 render_layer_map(img, finer_maps.maps["stage3"], title="stage3 (Finer-CAM)", output_path="stage3.png")
@@ -80,13 +89,19 @@ seewhodis fit --bundle path/to/bundle --output lenses/model_lens.pt --show-progr
 seewhodis map --bundle path/to/bundle --lens lenses/model_lens.pt \
   --image query.jpg --layer stage3 --mode jlens --center calib_mean --output stage3_jlens.png
 
-# Render an animated GIF across all hooked layers (layercam | finercam | gradcam | jlens | both)
+# Render an animated GIF across all hooked layers (use --jlens-normalize-mode global for Transformer depth trajectories)
 seewhodis gif --bundle path/to/bundle --lens lenses/model_lens.pt \
-  --image query.jpg --mode both --output trajectory.gif --storyboard storyboard.png
+  --image query.jpg --mode both --jlens-activation auto --jlens-normalize-mode global \
+  --output trajectory.gif --storyboard storyboard.png
 
-# Compute full workspace metrics (erank, spatial agreement, zero-continuation mAP, deletion AUC)
-seewhodis analyze --bundle path/to/bundle --lens lenses/model_lens.pt --output metrics.parquet
+# Compute full workspace metrics (erank, spatial agreement, sign diagnostics, zero-continuation mAP, deletion AUC)
+seewhodis analyze --bundle path/to/bundle --lens lenses/model_lens.pt --jlens-activation auto --output metrics.parquet
 ```
+
+### Transformer Middle-Layer Sign Inversion & Diagnostics
+- Use `normalize_mode="global"` (or `--jlens-normalize-mode global`) to scale trajectories by peak magnitude across depth so weak nonlinear middle layers are not stretched to `1.0` noise.
+- Use `activation_mode="auto"` (with `reference_maps=cam_res.maps`) or `"abs"` to mitigate background/sink sign inversion where `-proj` correlates positively with the target direction.
+- Pass `foreground_mask=...` with `mask_background=True` (or `--mask-background` in `analyze`) to suppress corner sink saturation prior to normalization, and inspect `layer_stats` (`neg_energy_frac`, `sign_inverted_frac`, `bg_leakage`) or `WorkspaceReport` columns (`jlens_signed_cam_cos`, `jlens_neg_energy_frac`, `jlens_sign_inverted_frac`).
 
 *(Pass `--trust-remote-code` / `trust_remote_code=True` when loading a bundle that uses a colocated `model.py` builder.)*
 
