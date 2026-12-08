@@ -282,21 +282,16 @@ class WorkspaceEvaluator:
                 split_type = str(meta["split_type"][0])
                 mask_path = str(meta["mask_path"][0])
 
-<<<<<<< HEAD
                 target_vec = self.bundle.gallery_vector_for_id(true_id)
                 confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
-=======
-            target_vec = self.bundle.gallery_vector_for_id(true_id)
-            confuser_vec = self.bundle.gallery_vector_for_id(conf_id) if conf_id else None
-            if target_vec is None and confuser_vec is not None:
-                obj: SaliencyObjective = CosineTargetObjective(confuser_vec)
-            else:
->>>>>>> fix/issue-3-unseen-objective
-                obj = resolve_objective(
-                    target_vec=target_vec,
-                    confuser_vec=confuser_vec,
-                    alpha=alpha if confuser_vec is not None else 0.0,
-                )
+                if target_vec is None and confuser_vec is not None:
+                    obj: SaliencyObjective = CosineTargetObjective(confuser_vec)
+                else:
+                    obj = resolve_objective(
+                        target_vec=target_vec,
+                        confuser_vec=confuser_vec,
+                        alpha=alpha if confuser_vec is not None else 0.0,
+                    )
 
                 cam_res = self.cam.attribute(x, objective=obj, layers=layers)
                 jlens_res = self.jlens.attribute(x, objective=obj, layers=layers)
