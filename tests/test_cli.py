@@ -125,7 +125,7 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
     )
     assert lens_path.exists()
 
-    for mode in ("layercam", "finercam", "gradcam", "jlens"):
+    for mode in ("layercam", "signed_layercam", "layercam_abs", "finercam", "gradcam", "jlens"):
         map_png = out_dir / f"stage1_{mode}.png"
         assert (
             main(
@@ -172,6 +172,8 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
                 "per_layer",
                 "--jlens-normalize-mode",
                 "global",
+                "--cam-mode",
+                "auto",
                 "--jlens-activation",
                 "auto",
                 "--output",
@@ -202,6 +204,8 @@ def test_cli_full_workflow(tmp_path: Path) -> None:
                 "--plot",
                 str(plot_path),
                 "--compute-faithfulness",
+                "--cam-mode",
+                "auto",
                 "--jlens-activation",
                 "auto",
                 "--jlens-normalize-mode",

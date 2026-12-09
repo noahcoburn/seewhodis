@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from typing import Literal
@@ -23,6 +23,16 @@ class HookSpec:
     stage_idx: int
     layout: LayoutType = "BCHW"
     spatial_hw: tuple[int, int] | None = None
+    prefix_tokens: int = 1
+
+    def __post_init__(self) -> None:
+        if self.prefix_tokens < 0:
+            raise ValueError(f"HookSpec.prefix_tokens must be >= 0, got {self.prefix_tokens}.")
+        if self.layout == "BN_CLS_HW" and self.prefix_tokens < 1:
+            raise ValueError(
+                "HookSpec with layout='BN_CLS_HW' requires prefix_tokens >= 1; "
+                "use layout='BN_HW' when no [CLS]/prefix tokens exist."
+            )
 
 
 @dataclass
@@ -72,12 +82,14 @@ def normalize_activation(
         return tensor.permute(0, 3, 1, 2), None
 
     if spec.layout == "BN_CLS_HW":
-        if tensor.ndim != 3 or tensor.shape[1] < 2:
+        prefix = spec.prefix_tokens
+        if tensor.ndim != 3 or tensor.shape[1] <= prefix:
             raise ValueError(
-                f"Hook '{spec.name}' expected 3D [B, 1+HW, C] tensor, got {tuple(tensor.shape)}."
+                f"Hook '{spec.name}' expected 3D [B, {prefix}+HW, C] tensor, "
+                f"got {tuple(tensor.shape)}."
             )
         cls_token = tensor[:, 0, :]
-        patches = tensor[:, 1:, :]
+        patches = tensor[:, prefix:, :]
         h, w = _infer_grid_hw(patches.shape[1], spec.spatial_hw)
         b, _, c = patches.shape
         spatial = patches.reshape(b, h, w, c).permute(0, 3, 1, 2)
@@ -107,9 +119,10 @@ def inject_channel_delta(
     if spec.layout == "BHWC":
         return tensor + delta[:, None, None, :]
     if spec.layout == "BN_CLS_HW":
-        cls_part = tensor[:, :1, :]
-        patch_part = tensor[:, 1:, :] + delta[:, None, :]
-        return torch.cat([cls_part, patch_part], dim=1)
+        prefix = spec.prefix_tokens
+        prefix_part = tensor[:, :prefix, :]
+        patch_part = tensor[:, prefix:, :] + delta[:, None, :]
+        return torch.cat([prefix_part, patch_part], dim=1)
     if spec.layout == "BN_HW":
         return tensor + delta[:, None, :]
     raise ValueError(f"Unsupported hook layout {spec.layout!r} on '{spec.name}'.")
@@ -168,6 +181,37 @@ def _unwrap_tensor(output: object, hook_name: str) -> torch.Tensor:
     )
 
 
+def _coerce_hook_spec(entry: object) -> HookSpec:
+    if isinstance(entry, HookSpec):
+        return entry
+    if isinstance(entry, Mapping):
+        raw_hw = entry.get("spatial_hw")
+        spatial_hw = (int(raw_hw[0]), int(raw_hw[1])) if raw_hw is not None else None
+        return HookSpec(
+            name=str(entry["name"]),
+            stage_idx=int(entry.get("stage_idx", 1)),
+            layout=entry.get("layout", "BCHW"),  # type: ignore[arg-type]
+            spatial_hw=spatial_hw,
+            prefix_tokens=int(entry.get("prefix_tokens", 1)),
+        )
+    if isinstance(entry, tuple | list):
+        if len(entry) == 3:
+            name, stage_idx, layout = entry
+            return HookSpec(name=str(name), stage_idx=int(stage_idx), layout=layout)  # type: ignore[arg-type]
+        if len(entry) == 4:
+            name, stage_idx, layout, prefix_tokens = entry
+            return HookSpec(
+                name=str(name),
+                stage_idx=int(stage_idx),
+                layout=layout,  # type: ignore[arg-type]
+                prefix_tokens=int(prefix_tokens),
+            )
+    raise ValueError(
+        "model.get_hook_specs() entries must be HookSpec, mapping, or 3/4-tuple "
+        "(name, stage_idx, layout[, prefix_tokens])."
+    )
+
+
 class ModelAdapter(ABC):
     """Architecture-agnostic adapter normalizing hooked model layers to `[B, C, H, W]`."""
 
@@ -180,10 +224,7 @@ class ModelAdapter(ABC):
         if hook_specs is not None:
             specs = list(hook_specs)
         elif hasattr(model, "get_hook_specs"):
-            specs = [
-                HookSpec(name=str(name), stage_idx=int(stage_idx), layout=layout)  # type: ignore[arg-type]
-                for name, stage_idx, layout in model.get_hook_specs()
-            ]
+            specs = [_coerce_hook_spec(entry) for entry in model.get_hook_specs()]
         else:
             specs = self._discover_hook_specs(model)
 

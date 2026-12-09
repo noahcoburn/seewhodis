@@ -20,7 +20,7 @@ from seewhodis.objectives import CosineTargetObjective, SaliencyObjective, resol
 if TYPE_CHECKING:
     from seewhodis.adapters.bundle import ModelBundle
     from seewhodis.jlens import ActivationMode, CenterMode, VisionJLensAnalyzer
-    from seewhodis.layercam import LayerCAMAnalyzer
+    from seewhodis.layercam import CAMMode, LayerCAMAnalyzer
     from seewhodis.projection import NormalizeMode
 
 
@@ -260,6 +260,7 @@ class WorkspaceEvaluator:
         jlens_activation_mode: ActivationMode = "relu",
         jlens_normalize_mode: NormalizeMode | None = None,
         mask_background: bool = False,
+        cam_mode: CAMMode | None = None,
     ) -> WorkspaceReport:
         """Evaluate every hooked layer across bundle probes and return WorkspaceReport."""
         state = self.jlens._require_state()
@@ -309,7 +310,7 @@ class WorkspaceEvaluator:
                             np.asarray(m_resized, dtype=np.float32) / 255.0
                         )
 
-                cam_res = self.cam.attribute(x, objective=obj, layers=layers)
+                cam_res = self.cam.attribute(x, objective=obj, layers=layers, cam_mode=cam_mode)
                 jlens_res = self.jlens.attribute(
                     x,
                     objective=obj,

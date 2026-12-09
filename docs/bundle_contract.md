@@ -14,7 +14,7 @@ Pass any PyTorch `nn.Module` directly into `CNNAdapter`, `SwinAdapter`, or `ViTA
 2. **Spatial-convertible hooked outputs**: Each hooked module output must match one of four layouts:
    - `"BCHW"`: `[B, C, H, W]` (standard CNNs)
    - `"BHWC"`: `[B, H, W, C]` (channel-last Swin / ConvNeXt)
-   - `"BN_CLS_HW"`: `[B, 1 + H*W, C]` (`[CLS]` token at index `0`, followed by `H*W` spatial tokens)
+   - `"BN_CLS_HW"`: `[B, prefix_tokens + H*W, C]` (`[CLS]` token at index `0`, optional register tokens `1..prefix_tokens-1`, followed by `H*W` spatial tokens; `prefix_tokens` defaults to `1` or `model.num_prefix_tokens`)
    - `"BN_HW"`: `[B, H*W, C]` (spatial tokens without `[CLS]`)
 3. **Differentiable path**: In `eval()` mode, running a dummy forward + backward pass must produce non-`None` gradients on every hooked module output.
 
@@ -44,7 +44,7 @@ my_bundle/
 | `weights_path` | No | `string` | Relative checkpoint path (defaults to `weights.safetensors`, then `weights.pt`) |
 | `model_factory` | Conditional | `string` | How to construct the model: `"timm:<name>"`, `"torchvision:<name>"`, `"pkg.mod:fn"`, or omitted if `model.py` exists (`trust_remote_code=True` required), a builder is registered via `register_model_builder()`, or `model=` is passed to `ModelBundle.load()` |
 | `model_config` | No | `object` | Keyword arguments passed to `model_factory` / `build_model` |
-| `hook_specs` | No | `list[object]` | Ordered `[{"name": "...", "stage_idx": 1, "layout": "BCHW"}]`. If omitted, `seewhodis` auto-discovers hooks (or calls `model.get_hook_specs()`). |
+| `hook_specs` | No | `list[object]` | Ordered `[{"name": "...", "stage_idx": 1, "layout": "BCHW", "prefix_tokens": 1}]`. If omitted, `seewhodis` auto-discovers hooks (or calls `model.get_hook_specs()`). |
 | `preprocess` | No | `"letterbox" \| "resize_center_crop"` | Defaults to `"letterbox"` |
 
 ### `calib_manifest.csv` Schema (for `fit` / `analyze`)

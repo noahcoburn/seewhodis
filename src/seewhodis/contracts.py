@@ -32,6 +32,7 @@ class HookSpecDict:
     stage_idx: int
     layout: str = "BCHW"
     spatial_hw: tuple[int, int] | None = None
+    prefix_tokens: int = 1
 
 
 @dataclass(frozen=True)
@@ -125,12 +126,22 @@ def validate_manifest(
                 )
             raw_hw = entry.get("spatial_hw")
             spatial_hw = (int(raw_hw[0]), int(raw_hw[1])) if raw_hw is not None else None
+            prefix_tokens = int(entry.get("prefix_tokens", 1))
+            if prefix_tokens < 0:
+                raise BundleValidationError(
+                    f"'hook_specs[{idx}].prefix_tokens' must be >= 0, got {prefix_tokens}."
+                )
+            if layout == "BN_CLS_HW" and prefix_tokens < 1:
+                raise BundleValidationError(
+                    f"'hook_specs[{idx}].prefix_tokens' must be >= 1 for layout='BN_CLS_HW'."
+                )
             parsed_hooks.append(
                 HookSpecDict(
                     name=str(entry["name"]),
                     stage_idx=int(entry.get("stage_idx", idx + 1)),
                     layout=layout,
                     spatial_hw=spatial_hw,
+                    prefix_tokens=prefix_tokens,
                 )
             )
         hook_specs = tuple(parsed_hooks)
@@ -251,10 +262,38 @@ def export_bundle(
     resolved_hooks = list(hook_specs) if hook_specs is not None else None
     if resolved_hooks is None and hasattr(model, "get_hook_specs"):
         raw = model.get_hook_specs()
-        resolved_hooks = [
-            {"name": name, "stage_idx": int(stage_idx), "layout": str(layout)}
-            for name, stage_idx, layout in raw
-        ]
+        resolved_hooks = []
+        for entry in raw:
+            if isinstance(entry, dict):
+                resolved_hooks.append(dict(entry))
+            elif (
+                hasattr(entry, "name")
+                and hasattr(entry, "stage_idx")
+                and hasattr(entry, "layout")
+            ):
+                resolved_hooks.append(
+                    {
+                        "name": str(entry.name),
+                        "stage_idx": int(entry.stage_idx),
+                        "layout": str(entry.layout),
+                        "prefix_tokens": int(getattr(entry, "prefix_tokens", 1)),
+                    }
+                )
+            elif len(entry) == 4:
+                name, stage_idx, layout, prefix_tokens = entry
+                resolved_hooks.append(
+                    {
+                        "name": str(name),
+                        "stage_idx": int(stage_idx),
+                        "layout": str(layout),
+                        "prefix_tokens": int(prefix_tokens),
+                    }
+                )
+            else:
+                name, stage_idx, layout = entry
+                resolved_hooks.append(
+                    {"name": name, "stage_idx": int(stage_idx), "layout": str(layout)}
+                )
 
     manifest: dict[str, Any] = {
         "arch_family": arch_family,

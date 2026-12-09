@@ -20,7 +20,7 @@ from seewhodis.adapters.bundle import (
 )
 from seewhodis.contracts import IMAGENET_MEAN, IMAGENET_STD, validate_bundle
 from seewhodis.jlens import VisionJLensAnalyzer
-from seewhodis.layercam import LayerCAMAnalyzer
+from seewhodis.layercam import CAMMode, LayerCAMAnalyzer
 from seewhodis.metrics import WorkspaceEvaluator, spatial_cosine_sim
 from seewhodis.objectives import SaliencyObjective, resolve_objective
 from seewhodis.render import (
@@ -217,12 +217,20 @@ def _cmd_fit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_cam_mode(args: argparse.Namespace) -> CAMMode:
+    if getattr(args, "cam_mode", None) is not None:
+        return args.cam_mode  # type: ignore[return-value]
+    if args.mode in ("gradcam", "signed_layercam", "layercam_abs"):
+        return args.mode  # type: ignore[return-value]
+    return "auto"
+
+
 def _cmd_map(args: argparse.Namespace) -> int:
     bundle, adapter, preprocess, device, _ = _load_source(args, validate_model=True)
     orig_img, x, obj = _resolve_target_for_image(args, bundle, adapter, preprocess, device)
 
-    if args.mode in ("layercam", "finercam", "gradcam"):
-        cam_mode = "gradcam" if args.mode == "gradcam" else "layercam"
+    if args.mode in ("layercam", "signed_layercam", "layercam_abs", "finercam", "gradcam"):
+        cam_mode = _resolve_cam_mode(args)
         analyzer = LayerCAMAnalyzer(adapter, cam_mode=cam_mode)
         res = analyzer.attribute(
             x,
@@ -263,8 +271,8 @@ def _cmd_gif(args: argparse.Namespace) -> int:
 
     cam_res = None
     jlens_res = None
-    if args.mode in ("layercam", "finercam", "gradcam", "both"):
-        cam_mode = "gradcam" if args.mode == "gradcam" else "layercam"
+    if args.mode in ("layercam", "signed_layercam", "layercam_abs", "finercam", "gradcam", "both"):
+        cam_mode = _resolve_cam_mode(args)
         cam_res = LayerCAMAnalyzer(adapter, cam_mode=cam_mode).attribute(
             x, objective=obj, normalize_mode=args.normalize_mode
         )
@@ -283,16 +291,18 @@ def _cmd_gif(args: argparse.Namespace) -> int:
             reference_maps=ref_maps,
         )
 
-    if args.mode in ("layercam", "finercam", "gradcam"):
+    if args.mode in ("layercam", "signed_layercam", "layercam_abs", "finercam", "gradcam"):
         assert cam_res is not None
         primary_maps = {k: v[0] for k, v in cam_res.maps.items()}
         secondary_maps = None
         raw_shapes = cam_res.raw_shapes
-        primary_label = (
-            "Grad-CAM"
-            if args.mode == "gradcam"
-            else ("Finer-CAM" if args.mode == "finercam" else "LayerCAM")
-        )
+        label_map = {
+            "gradcam": "Grad-CAM",
+            "finercam": "Finer-CAM",
+            "signed_layercam": "Signed LayerCAM",
+            "layercam_abs": "Abs LayerCAM",
+        }
+        primary_label = label_map.get(args.mode, "LayerCAM")
         secondary_label = ""
         metrics_seq = None
     elif args.mode == "jlens":
@@ -365,6 +375,7 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         jlens_activation_mode=args.jlens_activation,
         jlens_normalize_mode=args.jlens_normalize_mode,
         mask_background=args.mask_background,
+        cam_mode=args.cam_mode,
     )
     out_path = Path(args.output)
     if out_path.suffix == ".csv":
@@ -442,18 +453,39 @@ def build_parser() -> argparse.ArgumentParser:
             default="relu",
             help="Projection sign handling for J-Lens maps.",
         )
+        p_vis.add_argument(
+            "--cam-mode",
+            choices=["layercam", "signed_layercam", "layercam_abs", "gradcam", "auto"],
+            default=None,
+            help="Override gradient CAM formulation ('auto' selects signed_layercam on ViTs).",
+        )
         p_vis.add_argument("--output", type=Path, required=True)
         if cmd_name == "map":
             p_vis.add_argument("--layer", type=str, required=True)
             p_vis.add_argument(
                 "--mode",
-                choices=["layercam", "finercam", "gradcam", "jlens"],
+                choices=[
+                    "layercam",
+                    "signed_layercam",
+                    "layercam_abs",
+                    "finercam",
+                    "gradcam",
+                    "jlens",
+                ],
                 default="layercam",
             )
         else:
             p_vis.add_argument(
                 "--mode",
-                choices=["layercam", "finercam", "gradcam", "jlens", "both"],
+                choices=[
+                    "layercam",
+                    "signed_layercam",
+                    "layercam_abs",
+                    "finercam",
+                    "gradcam",
+                    "jlens",
+                    "both",
+                ],
                 default="both",
             )
             p_vis.add_argument("--duration-ms", type=int, default=400)
@@ -485,6 +517,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--mask-background",
         action="store_true",
         help="Mask J-Lens heatmaps to probe foreground before normalization.",
+    )
+    p_ana.add_argument(
+        "--cam-mode",
+        choices=["layercam", "signed_layercam", "layercam_abs", "gradcam", "auto"],
+        default=None,
+        help="Gradient CAM formulation ('auto' selects signed_layercam on ViTs).",
     )
 
     return parser

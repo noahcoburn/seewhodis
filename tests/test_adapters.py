@@ -214,3 +214,68 @@ def test_grad_checkpointing_context_method_and_attribute_guard() -> None:
             raise RuntimeError("boom")
     assert model_attr.grad_checkpointing is True
     assert model_attr.stage2.use_checkpoint is True
+
+
+def test_vit_adapter_handles_register_prefix_tokens_and_zero_prefix() -> None:
+    from seewhodis.adapters.base import inject_channel_delta
+
+    class _RegisterViT(nn.Module):
+        def __init__(self, dim: int = 12, num_reg: int = 4) -> None:
+            super().__init__()
+            self.num_prefix_tokens = 1 + num_reg
+            self.proj = nn.Conv2d(3, dim, kernel_size=4, stride=4)
+            self.prefix = nn.Parameter(torch.randn(1, 1 + num_reg, dim) * 0.02)
+            self.blocks = nn.ModuleList([nn.Linear(dim, dim), nn.Linear(dim, dim)])
+            self.head = nn.Linear(dim, 5)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            patches = self.proj(x).flatten(2).transpose(1, 2)
+            prefix = self.prefix.expand(x.shape[0], -1, -1)
+            tokens = torch.cat([prefix, patches], dim=1)
+            for blk in self.blocks:
+                tokens = tokens + torch.nn.functional.gelu(blk(tokens))
+            return self.head(tokens[:, 0, :] + tokens[:, self.num_prefix_tokens :, :].mean(dim=1))
+
+    reg_model = _RegisterViT(dim=12, num_reg=4)
+    adapter = ViTAdapter(reg_model)
+    assert all(s.layout == "BN_CLS_HW" and s.prefix_tokens == 5 for s in adapter.hook_specs)
+    acts = adapter.validate((3, 16, 16))
+    assert tuple(acts[0].spatial.shape) == (1, 12, 4, 4)
+    assert acts[0].cls_token is not None and tuple(acts[0].cls_token.shape) == (1, 12)
+
+    # Confirm delta injection leaves both [CLS] and register prefix tokens untouched
+    raw = torch.zeros(1, 21, 12)
+    delta = torch.ones(1, 12)
+    perturbed = inject_channel_delta(raw, delta, adapter.hook_specs[0])
+    assert torch.all(perturbed[:, :5, :] == 0.0)
+    assert torch.all(perturbed[:, 5:, :] == 1.0)
+
+    x = torch.randn(1, 3, 16, 16)
+    target = torch.tensor([1.0, 0.0, 0.0, 0.0, 0.0])
+    cam = LayerCAMAnalyzer(adapter).attribute(x, target_vec=target)
+    assert tuple(cam.maps["blocks.0"].shape) == (1, 16, 16)
+    lens = VisionJLensAnalyzer(adapter).fit([torch.randn(2, 3, 16, 16)])
+    jlens_res = lens.attribute(x, target_vec=target)
+    assert tuple(jlens_res.maps["blocks.0"].shape) == (1, 16, 16)
+
+    # num_prefix_tokens == 0 discovers BN_HW layout cleanly
+    class _NoPrefixViT(nn.Module):
+        def __init__(self, dim: int = 8) -> None:
+            super().__init__()
+            self.num_prefix_tokens = 0
+            self.proj = nn.Conv2d(3, dim, kernel_size=4, stride=4)
+            self.blocks = nn.ModuleList([nn.Linear(dim, dim)])
+            self.head = nn.Linear(dim, 4)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            tokens = self.proj(x).flatten(2).transpose(1, 2)
+            for blk in self.blocks:
+                tokens = tokens + blk(tokens)
+            return self.head(tokens.mean(dim=1))
+
+    no_prefix_adapter = ViTAdapter(_NoPrefixViT())
+    assert no_prefix_adapter.hook_specs[0].layout == "BN_HW"
+    assert no_prefix_adapter.hook_specs[0].prefix_tokens == 0
+    acts_np = no_prefix_adapter.validate((3, 16, 16))
+    assert acts_np[0].cls_token is None
+    assert tuple(acts_np[0].spatial.shape) == (1, 8, 4, 4)

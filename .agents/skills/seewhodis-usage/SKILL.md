@@ -33,7 +33,7 @@ lens.save("my_lens.pt")
 
 | Mode | Question Answered | Inputs Needed |
 | :--- | :--- | :--- |
-| `layercam` | Where does *this image* activate pixel-wise gradients toward the target? | `target_vec` / `target_class` (avoid `SelfNormObjective` on $L_2$-normalized outputs) |
+| `layercam` / `signed_layercam` / `layercam_abs` | Where does *this image* activate pixel-wise gradients toward the target? | `target_vec` / `target_class` (`cam_mode="auto"` selects `signed_layercam` on ViTs, `layercam` on CNNs) |
 | `finercam` | Which fine-grained regions separate target from a look-alike confuser? | `target_vec` + `confuser_vec`, `alpha` (e.g. `0.5`) |
 | `gradcam` | Which regions drive global channel-pooled gradient importance? | `target_vec` / `target_class` (`LayerCAMAnalyzer(..., cam_mode="gradcam")`) |
 | `jlens` | Where does the *input-invariant linear workspace* $\bar{J}_l$ read centered identity? | Fitted `LENS` + target/confuser direction (`center="calib_mean"` by default) |

@@ -14,7 +14,8 @@ from seewhodis.adapters.base import ModelAdapter
 from seewhodis.objectives import SaliencyObjective, SelfNormObjective, resolve_objective
 from seewhodis.projection import NormalizeMode, normalize_heatmaps, upsample_map
 
-CAMMode = Literal["layercam", "gradcam"]
+CAMMode = Literal["layercam", "signed_layercam", "layercam_abs", "gradcam", "auto"]
+_VALID_CAM_MODES = ("layercam", "signed_layercam", "layercam_abs", "gradcam", "auto")
 
 
 @dataclass
@@ -29,17 +30,17 @@ class AttributionResult:
 
 
 class LayerCAMAnalyzer:
-    """Extracts LayerCAM, Finer-CAM, or classic Grad-CAM heatmaps in one backward pass."""
+    """Extracts LayerCAM, signed LayerCAM, Finer-CAM, or Grad-CAM heatmaps in one backward pass."""
 
     def __init__(
         self,
         adapter: ModelAdapter,
         normalize_mode: NormalizeMode = "per_layer",
         smooth_sigma: float = 0.0,
-        cam_mode: CAMMode = "layercam",
+        cam_mode: CAMMode = "auto",
     ) -> None:
-        if cam_mode not in ("layercam", "gradcam"):
-            raise ValueError(f"Unsupported cam_mode {cam_mode!r}. Use 'layercam' or 'gradcam'.")
+        if cam_mode not in _VALID_CAM_MODES:
+            raise ValueError(f"Unsupported cam_mode {cam_mode!r}. Use one of {_VALID_CAM_MODES}.")
         self.adapter = adapter
         self.normalize_mode = normalize_mode
         self.smooth_sigma = float(smooth_sigma)
@@ -62,9 +63,12 @@ class LayerCAMAnalyzer:
         if x.ndim != 4:
             raise ValueError(f"Expected 4D input tensor [B, C, H, W], got {tuple(x.shape)}.")
         active_mode = cam_mode if cam_mode is not None else self.cam_mode
-        if active_mode not in ("layercam", "gradcam"):
-            raise ValueError(f"Unsupported cam_mode {active_mode!r}. Use 'layercam' or 'gradcam'.")
+        if active_mode not in _VALID_CAM_MODES:
+            raise ValueError(
+                f"Unsupported cam_mode {active_mode!r}. Use one of {_VALID_CAM_MODES}."
+            )
         active_norm = normalize_mode if normalize_mode is not None else self.normalize_mode
+        spec_map = {spec.name: spec for spec in self.adapter.select_specs(layers)}
 
         obj = resolve_objective(
             objective=objective,
@@ -95,16 +99,28 @@ class LayerCAMAnalyzer:
 
         raw_maps: dict[str, torch.Tensor] = {}
         raw_shapes: dict[str, tuple[int, int]] = {}
+        layer_stats: dict[str, dict[str, float]] = {}
         for name, act in activations.items():
             grad = gradients[name]
             raw_shapes[name] = (act.spatial.shape[2], act.spatial.shape[3])
-            if active_mode == "layercam":
+            layer_mode = active_mode
+            if layer_mode == "auto":
+                layout = spec_map[name].layout
+                layer_mode = "signed_layercam" if layout in ("BN_CLS_HW", "BN_HW") else "layercam"
+
+            if layer_mode == "layercam":
                 # LayerCAM weights each spatial position by ReLU(grad) before channel sum
                 cam = F.relu((F.relu(grad) * act.spatial).sum(dim=1))
+            elif layer_mode == "signed_layercam":
+                # Preserve (-grad) * (-act) > 0 contributions in zero-centered Transformer streams
+                cam = F.relu((grad * act.spatial).sum(dim=1))
+            elif layer_mode == "layercam_abs":
+                cam = (grad * act.spatial).sum(dim=1).abs()
             else:
                 # Classic Grad-CAM pools channel importance globally before weighting activations
                 weights = grad.mean(dim=(2, 3), keepdim=True)
                 cam = F.relu((weights * act.spatial).sum(dim=1))
+            layer_stats[name] = {"nonzero_frac": float((cam > 0).float().mean().item())}
             raw_maps[name] = upsample_map(
                 cam,
                 target_hw=target_hw,
@@ -113,4 +129,9 @@ class LayerCAMAnalyzer:
             )
 
         normed = normalize_heatmaps(raw_maps, mode=active_norm)
-        return AttributionResult(maps=normed, raw_shapes=raw_shapes, output=output)
+        return AttributionResult(
+            maps=normed,
+            raw_shapes=raw_shapes,
+            output=output,
+            layer_stats=layer_stats,
+        )

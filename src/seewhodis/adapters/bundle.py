@@ -352,6 +352,7 @@ class ModelBundle:
                     stage_idx=h.stage_idx,
                     layout=h.layout,  # type: ignore[arg-type]
                     spatial_hw=h.spatial_hw,
+                    prefix_tokens=h.prefix_tokens,
                 )
                 for h in manifest.hook_specs
             ]

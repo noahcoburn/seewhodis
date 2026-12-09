@@ -154,3 +154,37 @@ def test_load_bundle_requires_instantiation_mechanism(tmp_path: Path) -> None:
     # Caller-supplied model= still works cleanly
     bundle = ModelBundle.load(bundle_dir, model=_TinyCNN(embed_dim=4))
     assert bundle.adapter.layer_names == ["stage1", "stage2"]
+
+
+def test_bundle_preserves_and_validates_prefix_tokens(tmp_path: Path) -> None:
+    class _RegViTBundleModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = nn.ModuleList([nn.Linear(4, 4)])
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            patches = torch.zeros(x.shape[0], 16, 4, device=x.device)
+            prefix = torch.ones(x.shape[0], 5, 4, device=x.device)
+            tokens = torch.cat([prefix, patches], dim=1) + x.mean(dim=(2, 3))[:, :1].unsqueeze(1)
+            tokens = self.blocks[0](tokens)
+            return tokens.mean(dim=1)
+
+    bundle_dir = export_bundle(
+        output_dir=tmp_path / "reg_vit_bundle",
+        model=_RegViTBundleModel(),
+        arch_family="vit",
+        input_size=(3, 16, 16),
+        hook_specs=[
+            {"name": "blocks.0", "stage_idx": 1, "layout": "BN_CLS_HW", "prefix_tokens": 5}
+        ],
+    )
+    bundle = ModelBundle.load(bundle_dir, model=_RegViTBundleModel(), validate=True)
+    assert bundle.adapter.hook_specs[0].prefix_tokens == 5
+
+    # Invalid prefix_tokens=0 for BN_CLS_HW fails manifest validation
+    bad_manifest_path = bundle_dir / "model_manifest.json"
+    bad_manifest = json.loads(bad_manifest_path.read_text(encoding="utf-8"))
+    bad_manifest["hook_specs"][0]["prefix_tokens"] = 0
+    bad_manifest_path.write_text(json.dumps(bad_manifest), encoding="utf-8")
+    with pytest.raises(BundleValidationError, match="prefix_tokens"):
+        validate_bundle(bundle_dir)

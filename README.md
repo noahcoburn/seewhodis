@@ -41,8 +41,8 @@ adapter.validate(input_size=(3, 224, 224))
 lens = VisionJLensAnalyzer(adapter).fit(calib_loader, chunk_size=32, show_progress=True)
 lens.save("lenses/my_model_lens.pt")
 
-# 3. Attribute a single layer or full depth trajectory
-cam = LayerCAMAnalyzer(adapter, cam_mode="layercam")
+# 3. Attribute a single layer or full depth trajectory (cam_mode="auto" uses signed_layercam on ViTs)
+cam = LayerCAMAnalyzer(adapter, cam_mode="auto")
 gradcam = LayerCAMAnalyzer(adapter, cam_mode="gradcam")
 finer_maps = cam.attribute(x, target_vec=z_target, confuser_vec=z_confuser, alpha=0.5)
 jlens_maps = lens.attribute(
@@ -99,6 +99,7 @@ seewhodis analyze --bundle path/to/bundle --lens lenses/model_lens.pt --jlens-ac
 ```
 
 ### Transformer Middle-Layer Sign Inversion & Diagnostics
+- `LayerCAMAnalyzer(..., cam_mode="auto")` (default) automatically selects `signed_layercam` (`F.relu((grad * act).sum(dim=1))`) on `BN_CLS_HW`/`BN_HW` Transformer blocks to avoid blank/sparse maps on zero-centered residual streams; `ViTAdapter` also auto-reads `model.num_prefix_tokens` (e.g. `5` for DINOv2 with 4 register tokens).
 - Use `normalize_mode="global"` (or `--jlens-normalize-mode global`) to scale trajectories by peak magnitude across depth so weak nonlinear middle layers are not stretched to `1.0` noise.
 - Use `activation_mode="auto"` (with `reference_maps=cam_res.maps`) or `"abs"` to mitigate background/sink sign inversion where `-proj` correlates positively with the target direction.
 - Pass `foreground_mask=...` with `mask_background=True` (or `--mask-background` in `analyze`) to suppress corner sink saturation prior to normalization, and inspect `layer_stats` (`neg_energy_frac`, `sign_inverted_frac`, `bg_leakage`) or `WorkspaceReport` columns (`jlens_signed_cam_cos`, `jlens_neg_energy_frac`, `jlens_sign_inverted_frac`).
